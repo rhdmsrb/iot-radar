@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IoT Radar</title>
+<!-- AI-use note: starter dashboard drafted with an AI assistant (Claude). -->
+<!-- mqtt.js 4.3.7 (MIT) served locally so the demo works without internet; CDN as fallback -->
+<script src="/mqtt.min.js"></script>
+<script>window.mqtt || document.write('<script src="https://unpkg.com/mqtt@4.3.7/dist/mqtt.min.js"><\/script>')</script>
+<style>
+  :root { --bg:#020a04; --panel:#06140a; --line:#0f3d1c; --ph:#39ff7a; --dim:#1d7a3e; --warn:#ff4d4d; --txt:#c8ffd9; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--txt); font-family: ui-monospace, Menlo, Consolas, monospace; }
+  header { display:flex; justify-content:space-between; align-items:center; padding:10px 16px; border-bottom:1px solid var(--line); }
+  header h1 { margin:0; font-size:18px; color:var(--ph); letter-spacing:2px; }
+  .pills span { margin-left:8px; padding:2px 8px; border:1px solid var(--line); border-radius:10px; font-size:12px; }
+  .ok { color:var(--ph); } .bad { color:var(--warn); }
+  main { display:grid; grid-template-columns: 1fr 320px; gap:12px; padding:12px; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px; }
+  canvas { width:100%; height:auto; display:block; }
+  h2 { font-size:13px; color:var(--dim); margin:0 0 8px; text-transform:uppercase; letter-spacing:1px; }
+  button { background:transparent; color:var(--ph); border:1px solid var(--dim); border-radius:6px; padding:6px 10px; margin:2px; font-family:inherit; cursor:pointer; }
+  button:hover { background:#0b2a14; }
+  button.danger { color:var(--warn); border-color:var(--warn); }
+  label { display:block; font-size:12px; margin-top:8px; color:var(--dim); }
+  input[type=range] { width:100%; }
+  input[type=number] { width:64px; background:var(--bg); color:var(--txt); border:1px solid var(--line); padding:3px; }
+  #log { height:180px; overflow-y:auto; font-size:12px; line-height:1.5; }
+  #log .alert { color:var(--warn); }
+  #snap { width:100%; border-radius:6px; display:none; margin-top:6px; }
+  #banner { display:none; background:var(--warn); color:#000; text-align:center; padding:6px; font-weight:bold; letter-spacing:2px; }
+  table { width:100%; font-size:12px; border-collapse:collapse; }
+  td, th { text-align:left; padding:2px 4px; border-bottom:1px solid var(--line); }
+</style>
+</head>
+<body>
+<header>
+  <h1>&#9673; IOT RADAR</h1>
+  <div class="pills">
+    <span id="p-broker" class="bad">broker</span>
+    <span id="p-head" class="bad">head</span>
+    <span id="p-server" class="bad">server</span>
+    <span id="p-armed">-</span>
+    <span id="p-temp">-</span>
+  </div>
+</header>
+<div id="banner">INTRUDER DETECTED</div>
+<main>
+  <div class="card">
+    <canvas id="radar" width="1000" height="560"></canvas>
+    <table id="tracks"><thead><tr><th>ID</th><th>Bearing</th><th>Range</th><th>Speed</th></tr></thead><tbody></tbody></table>
+  </div>
+  <div>
+    <div class="card">
+      <h2>Control</h2>
+      <button onclick="cmd({cmd:'arm'})">Arm</button>
+      <button onclick="cmd({cmd:'disarm'})">Disarm</button>
+      <button onclick="cmd({cmd:'relearn'})">Relearn room</button><br>
+      <button onclick="cmd({cmd:'pause'})">Pause</button>
+      <button onclick="cmd({cmd:'resume'})">Resume</button>
+      <button onclick="lockNearest()">Lock nearest</button>
+      <button onclick="cmd({cmd:'unlock'})">Unlock</button>
+      <label>Servo settle time: <span id="sv">40</span> ms (lower = faster sweep, noisier)</label>
+      <input type="range" min="15" max="150" value="40" oninput="sv.textContent=this.value" onchange="cmd({cmd:'speed',settle_ms:+this.value})">
+      <label>Sweep range (deg)</label>
+      <input type="number" id="rmin" value="10"> to <input type="number" id="rmax" value="170">
+      <button onclick="cmd({cmd:'range',min:+rmin.value,max:+rmax.value})">Set</button>
+      <label><input type="checkbox" checked onchange="cmd({cmd:'fusion',on:this.checked})"> Require mmWave to agree (sensor fusion)</label>
+      <div id="lockinfo" style="margin-top:8px"></div>
+    </div>
+    <div class="card" style="margin-top:12px">
+      <h2>Last alert</h2>
+      <div id="alertinfo">none yet</div>
+      <img id="snap" alt="alert snapshot">
+    </div>
+    <div class="card" style="margin-top:12px">
+      <h2>Event log</h2>
+      <div id="log"></div>
+    </div>
+  </div>
+</main>
+<script>
+const MAX_R = 400;                    // cm shown on the scope
+const cv = document.getElementById('radar'), g = cv.getContext('2d');
+const W = cv.width, H = cv.height, CX = W / 2, CY = H - 20, SCALE = (H - 40) / MAX_R;
+let sweepAngle = 90, raw = [], scan = [], dets = [], tracks = [], learning = false, alertUntil = 0;
+
+const toXY = (a, d) => { const r = a * Math.PI / 180; return [CX + Math.cos(r) * d * SCALE, CY - Math.sin(r) * d * SCALE]; };
+const cmXY = (x, y) => [CX + x * SCALE, CY - y * SCALE];
+
+function draw() {
+  const now = performance.now();
+  g.fillStyle = '#020a04'; g.fillRect(0, 0, W, H);
+  // grid
+  g.strokeStyle = '#0f3d1c'; g.fillStyle = '#1d7a3e'; g.font = '14px monospace'; g.lineWidth = 1;
+  for (let r = 100; r <= MAX_R; r += 100) {
+    g.beginPath(); g.arc(CX, CY, r * SCALE, Math.PI, 0); g.stroke();
+    g.fillText(r / 100 + ' m', CX + 4, CY - r * SCALE + 14);
+  }
+  for (let a = 0; a <= 180; a += 30) { const [x, y] = toXY(a, MAX_R); g.beginPath(); g.moveTo(CX, CY); g.lineTo(x, y); g.stroke(); g.fillText(a + '°', x - 12, y - 4); }
+  // filtered scan outline (the room)
+  g.strokeStyle = 'rgba(57,255,122,0.25)'; g.beginPath();
+  scan.forEach(([a, d], i) => { const [x, y] = toXY(a, Math.min(d, MAX_R)); i ? g.lineTo(x, y) : g.moveTo(x, y); }); g.stroke();
+  // raw echoes, fading over 4 s
+  raw = raw.filter(p => now - p.t < 4000);
+  raw.forEach(p => { if (p.d <= 0 || p.d > MAX_R) return; const [x, y] = toXY(p.a, p.d); g.fillStyle = `rgba(57,255,122,${1 - (now - p.t) / 4000})`; g.fillRect(x - 2, y - 2, 4, 4); });
+  // sweep beam with afterglow
+  for (let i = 0; i < 12; i++) {
+    const [x, y] = toXY(sweepAngle, MAX_R); g.strokeStyle = `rgba(57,255,122,${0.6 - i * 0.05})`; g.lineWidth = 2;
+    g.beginPath(); g.moveTo(CX, CY); g.lineTo(x, y); g.stroke();
+  }
+  g.lineWidth = 1;
+  // detections
+  dets.forEach(d => { const [x, y] = cmXY(d.x, d.y); g.strokeStyle = '#ffd24d'; g.strokeRect(x - 6, y - 6, 12, 12); });
+  // tracks with trails
+  tracks.forEach(t => {
+    g.strokeStyle = 'rgba(255,77,77,0.5)'; g.beginPath();
+    t.trail.forEach(([px, py], i) => { const [x, y] = cmXY(px, py); i ? g.lineTo(x, y) : g.moveTo(x, y); }); g.stroke();
+    const [x, y] = cmXY(t.x, t.y);
+    g.fillStyle = '#ff4d4d'; g.beginPath(); g.arc(x, y, 9, 0, 2 * Math.PI); g.fill();
+    g.fillStyle = '#ffd9d9'; g.fillText(`#${t.id} ${Math.round(t.r)}cm`, x + 12, y - 10);
+    // velocity arrow (1 s ahead)
+    const [vx, vy] = cmXY(t.x + t.vx, t.y + t.vy); g.strokeStyle = '#ff9d9d'; g.beginPath(); g.moveTo(x, y); g.lineTo(vx, vy); g.stroke();
+  });
+  if (learning) { g.fillStyle = '#ffd24d'; g.font = '20px monospace'; g.fillText('LEARNING EMPTY ROOM... keep area clear', 20, 30); }
+  document.getElementById('banner').style.display = now < alertUntil ? 'block' : 'none';
+  requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
+
+function log(text, cls) {
+  const el = document.getElementById('log'), line = document.createElement('div');
+  line.textContent = new Date().toLocaleTimeString() + '  ' + text; if (cls) line.className = cls;
+  el.prepend(line); while (el.children.length > 200) el.lastChild.remove();
+}
+const pill = (id, ok, text) => { const e = document.getElementById(id); e.className = ok ? 'ok' : 'bad'; if (text) e.textContent = text; };
+
+// ---- MQTT over WebSockets, straight to the broker on the Pi ----
+const client = mqtt.connect(`ws://${location.hostname || 'localhost'}:9001`);
+client.on('connect', () => { pill('p-broker', true); log('connected to broker'); client.subscribe('radar/#'); });
+client.on('close', () => pill('p-broker', false));
+client.on('message', (topic, payload) => {
+  let m; try { m = JSON.parse(payload.toString()); } catch { return; }
+  if (topic === 'radar/raw') { sweepAngle = m.a; raw.push({ a: m.a, d: m.d, t: performance.now() }); }
+  else if (topic === 'radar/tracks') {
+    scan = m.scan; dets = m.detections; tracks = m.tracks; learning = m.learning;
+    document.querySelector('#tracks tbody').innerHTML = tracks.map(t =>
+      `<tr><td>#${t.id}</td><td>${t.a.toFixed(0)}°</td><td>${t.r.toFixed(0)} cm</td><td>${t.speed.toFixed(0)} cm/s</td></tr>`).join('');
+  }
+  else if (topic === 'radar/alert') {
+    alertUntil = performance.now() + 4000;
+    const msg = `ALERT track #${m.track_id} at ${m.a.toFixed(0)}°, ${m.r.toFixed(0)} cm${m.fused ? ' (radar + mmWave)' : ''}`;
+    log(msg, 'alert'); document.getElementById('alertinfo').textContent = msg;
+    const img = document.getElementById('snap');
+    if (m.snapshot) { img.src = m.snapshot + '?t=' + Date.now(); img.style.display = 'block'; }
+  }
+  else if (topic === 'radar/status') {
+    pill('p-server', m.server, 'server');
+    pill('p-armed', !m.armed, m.armed ? 'ARMED' : 'SAFE');
+    if (m.temp_c != null) document.getElementById('p-temp').textContent = (Array.isArray(m.temp_c) ? m.temp_c[0] : m.temp_c) + '°C';
+  }
+  else if (topic === 'radar/head/status') { pill('p-head', m.online, 'head'); log('sensor head ' + (m.online ? 'online' : 'OFFLINE')); }
+  else if (topic === 'radar/env') { document.getElementById('p-temp').textContent = m.temp_c + '°C'; }
+  else if (topic === 'radar/lock') { sweepAngle = m.a; raw.push({ a: m.a, d: m.d, t: performance.now() }); document.getElementById('lockinfo').textContent = `LOCKED ${m.a}°: ${m.d} cm`; }
+});
+
+function cmd(obj) { client.publish('radar/cmd', JSON.stringify(obj)); log('sent ' + JSON.stringify(obj)); }
+function lockNearest() {
+  if (!tracks.length) { log('no track to lock on'); return; }
+  const t = tracks.reduce((a, b) => (a.r < b.r ? a : b));
+  cmd({ cmd: 'lock', angle: Math.round(t.a) });
+}
+</script>
+</body>
+</html>
